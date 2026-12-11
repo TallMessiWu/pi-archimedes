@@ -70,15 +70,23 @@ async function harness({ name, branch = [], persistent = true, auth = true, sett
   }
   emit("session_start", { reason: "startup" });
   return { calls, names, notices, ctx, extension, runtime: loaded.runtime, emit,
-    input: (text = "实现首次输入后立即命名", source = "interactive") => emit("input", { text, source }),
+    input: (text = "实现首次输入后立即命名", source = "interactive", expandedPrompt = text) => {
+      emit("input", { text, source });
+      if (expandedPrompt !== null) {
+        emit("before_agent_start", { messageType: "user", prompt: expandedPrompt });
+      }
+    },
     rename: title => { name = title; },
     switchId: value => { id = value; },
   };
 }
 
-test("starts at input before history or agent events; one in-flight request; no title/spinner hooks", async () => {
+test("starts at before_agent_start before agent execution; one in-flight request; no title/spinner hooks", async () => {
   const h = await harness();
-  assert.deepEqual([...h.extension.handlers.keys()].sort(), ["input", "session_shutdown", "session_start"]);
+  assert.deepEqual(
+    [...h.extension.handlers.keys()].sort(),
+    ["before_agent_start", "input", "session_shutdown", "session_start"],
+  );
   h.input();
   assert.equal(h.calls.length, 1);
   assert.equal(JSON.parse(h.calls[0].context.messages[0].content).originalUserInput, "实现首次输入后立即命名");
@@ -92,6 +100,57 @@ test("starts at input before history or agent events; one in-flight request; no 
   assert.deepEqual(h.names, ["测试会话命名"]);
   h.input();
   assert.equal(h.calls.length, 1);
+});
+
+test("extracts expanded <skill> blocks with Chinese body and hoists user args ahead of truncation", async () => {
+  const h = await harness();
+  const expandedNoArgs = [
+    '<skill name="pr-ci-watch" location="/repo/.agents/skills/pr-ci-watch/SKILL.md">',
+    "References are relative to /repo/.agents/skills/pr-ci-watch.",
+    "",
+    "# PR 检视与 CI 监控",
+    "你是 PR 检视意见与 CI 监控助手。",
+    "</skill>",
+  ].join("\n");
+  h.input("/skill:pr-ci-watch", "interactive", expandedNoArgs);
+  assert.equal(h.calls.length, 1);
+  assert.equal(
+    JSON.parse(h.calls[0].context.messages[0].content).originalUserInput,
+    "[skill: pr-ci-watch]\n# PR 检视与 CI 监控\n你是 PR 检视意见与 CI 监控助手。",
+  );
+  h.calls[0].resolve(response("PR 检视与 CI 监控"));
+  await flush();
+  assert.deepEqual(h.names, ["PR 检视与 CI 监控"]);
+
+  // Long SKILL.md body with trailing user args: args must stay at the front and never get truncated away.
+  const h2 = await harness();
+  const expandedWithArgs = [
+    '<skill name="pr-ci-watch" location="/repo/.agents/skills/pr-ci-watch/SKILL.md">',
+    "References are relative to /repo/.agents/skills/pr-ci-watch.",
+    "",
+    "# PR 检视与 CI 监控",
+    "很长的技能正文。".repeat(120),
+    "</skill>",
+    "",
+    "帮我盯着 PR #44363 的 CI",
+  ].join("\r\n");
+  h2.input("/skill:pr-ci-watch 帮我盯着 PR #44363 的 CI", "interactive", expandedWithArgs);
+  const sent = JSON.parse(h2.calls[0].context.messages[0].content).originalUserInput;
+  assert.ok(sent.startsWith("[skill: pr-ci-watch] 帮我盯着 PR #44363 的 CI\n# PR 检视与 CI 监控"));
+  assert.equal(Array.from(sent).length, 500);
+  h2.calls[0].resolve(response("PR #44363 CI 监控"));
+  await flush();
+});
+
+test("skips custom before_agent_start runs and inputs handled before before_agent_start", async () => {
+  const h = await harness();
+  h.emit("before_agent_start", { messageType: "custom", message: { role: "custom", content: "bg done" } });
+  h.input("/handled-by-extension", "interactive", null);
+  assert.equal(h.calls.length, 0);
+  h.input("真正对话");
+  assert.equal(h.calls.length, 1);
+  h.calls[0].resolve(response());
+  await flush();
 });
 
 test("existing and in-flight manual names win", async () => {
@@ -156,7 +215,7 @@ test("ephemeral, blank and extension-generated inputs are skipped", async () => 
   await flush();
 });
 
-test("unnamed resumed sessions keep their original prompt, not the follow-up", async () => {
+test("unnamed resumed sessions keep their original prompt, including expanded <skill> blocks", async () => {
   const h = await harness({ branch: [
     { type: "message", message: { role: "user", content: [{ type: "text", text: "原始主题" }] } },
     { type: "message", message: { role: "assistant", content: [{ type: "text", text: "旧回答" }] } },
@@ -165,6 +224,27 @@ test("unnamed resumed sessions keep their original prompt, not the follow-up", a
   assert.equal(JSON.parse(h.calls[0].context.messages[0].content).originalUserInput, "原始主题");
   assert.ok(!JSON.stringify(h.calls[0].context).includes("旧回答"));
   h.calls[0].resolve(response());
+  await flush();
+
+  const skillMsg = [
+    '<skill name="sglang-codeowner-review" location="/repo/.agents/skills/sglang-codeowner-review/SKILL.md">',
+    "References are relative to /repo/.agents/skills/sglang-codeowner-review.",
+    "",
+    "# SGLang CODEOWNERS 代码检视巡检",
+    "任务目标：巡检上游 PR。",
+    "</skill>",
+    "",
+    "只看最近 24 小时",
+  ].join("\n");
+  const hSkill = await harness({ branch: [
+    { type: "message", message: { role: "user", content: [{ type: "text", text: skillMsg }] } },
+  ] });
+  hSkill.input("继续");
+  assert.equal(
+    JSON.parse(hSkill.calls[0].context.messages[0].content).originalUserInput,
+    "[skill: sglang-codeowner-review] 只看最近 24 小时\n# SGLang CODEOWNERS 代码检视巡检\n任务目标：巡检上游 PR。",
+  );
+  hSkill.calls[0].resolve(response("SGLang 代码检视巡检"));
   await flush();
 });
 

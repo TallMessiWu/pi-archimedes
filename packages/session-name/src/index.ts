@@ -86,6 +86,41 @@ const TITLE_PROMPT = [
   "Return only the title: no answer, label, quotes, Markdown, or ending punctuation.",
 ].join("\n");
 
+/**
+ * Normalize a user prompt (including Pi's expanded `<skill name="...">...</skill>` blocks)
+ * into a bounded snippet for background naming.
+ * For expanded skill blocks, trailing user arguments are hoisted ahead of the skill body
+ * so explicit user context and language are never truncated by long `SKILL.md` content,
+ * while retaining the skill's own heading/description (e.g. Chinese skill bodies invoked
+ * via an English `/skill:...` slug).
+ */
+export function formatUserPromptForNaming(raw: string, maxChars = 500): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+
+  let formatted = trimmed;
+  if (trimmed.startsWith("<skill ") || trimmed.startsWith("<skill>")) {
+    const openEnd = trimmed.indexOf(">");
+    const closeIdx = trimmed.lastIndexOf("</skill>");
+    if (openEnd !== -1 && closeIdx > openEnd) {
+      const openTag = trimmed.slice(0, openEnd + 1);
+      const skillName = /\bname="([^"]+)"/.exec(openTag)?.[1]?.trim() ?? "";
+      const rawBody = trimmed.slice(openEnd + 1, closeIdx).trim();
+      const body = rawBody.replace(/^References are relative to [^\r\n]*\r?\n+/, "").trim();
+      const args = trimmed.slice(closeIdx + "</skill>".length).trim();
+
+      const header = skillName && args
+        ? `[skill: ${skillName}] ${args}`
+        : skillName
+          ? `[skill: ${skillName}]`
+          : args;
+      formatted = header && body ? `${header}\n${body}` : header || body;
+    }
+  }
+
+  return Array.from(formatted).slice(0, maxChars).join("");
+}
+
 function firstUserText(ctx: ExtensionContext): string | undefined {
   for (const entry of ctx.sessionManager.getBranch()) {
     if (entry.type !== "message" || entry.message.role !== "user") continue;
@@ -93,7 +128,8 @@ function firstUserText(ctx: ExtensionContext): string | undefined {
     const text = (typeof content === "string" ? content : content
       .filter((part) => part.type === "text")
       .map((part) => part.text).join("\n")).trim();
-    if (text) return text.slice(0, 500);
+    const formatted = formatUserPromptForNaming(text, 500);
+    if (formatted) return formatted;
   }
   return undefined;
 }
@@ -103,6 +139,7 @@ export function registerSessionName(pi: ExtensionAPI) {
     return {
       active: true,
       firstPrompt: undefined as string | undefined,
+      lastInputFromExtension: false,
       pending: undefined as AbortController | undefined,
       failures: 0,
     };
@@ -121,14 +158,25 @@ export function registerSessionName(pi: ExtensionAPI) {
     state.pending?.abort();
   });
 
-  pi.on("input", (event, ctx) => {
-    if (event.source === "extension" || !event.text.trim()) return;
+  pi.on("input", (event) => {
+    state.lastInputFromExtension = event.source === "extension";
+  });
+
+  pi.on("before_agent_start", (event, ctx) => {
+    if (event.messageType !== "user") return;
+    const fromExtension = state.lastInputFromExtension;
+    state.lastInputFromExtension = false;
+    if (fromExtension) return;
+
+    const formatted = formatUserPromptForNaming(event.prompt, 500);
+    if (!formatted) return;
     if (!state.active || state.pending || state.failures >= 3 || pi.getSessionName()) return;
     if (!ctx.sessionManager.getSessionFile()) return;
 
-    // input precedes persistence of the new message. Resumed unnamed sessions
-    // use their original user message, not the latest follow-up.
-    state.firstPrompt ??= firstUserText(ctx) ?? event.text.trim().slice(0, 500);
+    // before_agent_start precedes persistence of the new message while still carrying
+    // expanded /skill: and prompt template text. Resumed unnamed sessions keep their
+    // original user message instead of the latest follow-up.
+    state.firstPrompt ??= firstUserText(ctx) ?? formatted;
     const attemptState = state;
     const controller = new AbortController();
     const sessionId = ctx.sessionManager.getSessionId();
